@@ -329,10 +329,14 @@ GPU work happens only on the render thread.
 Chrome runs headless and has no audio output device. A script injected into the page taps its Web Audio graph:
 
 ```js
-createMediaElementSource(video) → AudioWorklet → Runtime.addBinding
+createMediaElementSource(video) → per-element gain → mix → AudioWorklet → Runtime.addBinding
 ```
 
 Samples arrive on the Java side as float arrays and are mixed into the game's audio.
+
+**One player per page.** Sites keep several `video` elements alive at once — Bilibili leaves the previous player attached during a route change, and the front page holds muted previews beside the real one. Connecting every tapped element to one mix sums them, which is heard as the same video twice, slightly out of phase. The page picks the largest visible, unmuted, playing element and holds the rest at gain 0.
+
+Gain 0, not a disconnect: a tapped element whose source feeds nothing stops having its clock advanced by Chrome. Measured — such an element reports `paused: false, readyState: 4` with `currentTime` frozen at 0 for six seconds while emitting `suspend`. A site that tracks its own position then sees a stalled player.
 
 ### Why each screen gets its own window
 

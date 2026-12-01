@@ -335,10 +335,14 @@ Chrome 合成 → Page.startScreencast → JPEG 帧
 Chrome 是 headless 的，没有音频输出设备。所以在页面里注入脚本：
 
 ```js
-createMediaElementSource(video) → AudioWorklet → Runtime.addBinding 回传
+createMediaElementSource(video) → 每元素增益 → 混音 → AudioWorklet → Runtime.addBinding 回传
 ```
 
 音频样本以 float 数组送回 Java 侧，交给游戏混音后输出。
+
+**每个网页只出一路声音。** 站点会同时保留多个 `video`：B 站切换视频时旧播放器还挂在文档上，首页也有未静音的预览。把所有被捕获的元素接进同一个混音，它们就会相加 —— 听感就是同一个视频播了两遍、略有相位差。现在只选「可见面积最大、未静音、正在播放」的那个，其余的音量压到 0。
+
+用 0 增益而不是断开：被捕获的元素如果输出节点不再接任何东西，Chrome 就会停止推进它的时钟。实测该元素会报 `paused: false, readyState: 4`，而 `currentTime` 连续 6 秒停在 0，同时发出 `suspend`。对会记录自身播放进度的站点（B 站就是），这等于播放器卡住。
 
 ### 为什么每块屏幕单独开窗口
 

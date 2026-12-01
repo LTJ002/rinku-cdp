@@ -63,6 +63,7 @@ Full guide: [README](https://github.com/LTJ002/rinku-cdp#readme)
 
 ## Fixed in this version
 
+- **Duplicate audio on video sites** — only one player per page is now audible. Chrome keeps several `video` elements alive at once on real sites, and every tapped element used to be summed into the same mix, so the same clip played twice, slightly out of phase. The largest visible, unmuted, playing element is chosen; the rest are held at zero gain rather than disconnected, because disconnecting a tapped element stops Chrome advancing its clock and the site sees a stalled player.
 - **Multi-screen black screens** — each screen now gets its own Chrome window. Chrome composites zero frames for background tabs, which is why only one wall used to show a picture while the others stayed black with audio playing.
 - **Screen creation failing** — no longer compares block facing. The measurement used to reject any wall whose blocks were placed while walking, so "Create Screen" silently did nothing. Failures now name the offending coordinate.
 - **Hardware decoding** — follows Chrome's codec choice instead of forcing AV1.
@@ -74,8 +75,8 @@ Full guide: [README](https://github.com/LTJ002/rinku-cdp#readme)
 
 ```
 rinku-3.1.0-cdp.jar
-  size:   150,651 bytes
-  sha256: 0E7473B80F29BA524A0ACB92853B3C7AFB64F51D8686C0F046033FEAB80C6CFB
+  size:   152,686 bytes
+  sha256: F103E1757AD743E1BC99465537190CE2E267DFE758C0CCD06F9D97CEDA0C26E3
 
 webdisplays-1.2.25-26.1.2.jar
   size:   363,258 bytes

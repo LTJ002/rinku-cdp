@@ -240,6 +240,11 @@ public final class PageAudio {
                     + "tapped:n.tapped||0,processor:n.processor||null,worklet:n.workletStatus,"
                     + "keepAlive:!!n.keepAlive,"
                     + "untapped:n.untapped||0,"
+                    + "sources:n.sources?n.sources.size:null,"
+                    + "audible:(function(){var m=n.audible;if(!m)return null;"
+                    + "var r=m.getBoundingClientRect();"
+                    + "return m.tagName.toLowerCase()+':'+Math.round(r.width)+'x'+Math.round(r.height)"
+                    + "+'@'+m.currentTime.toFixed(1)})();"
                     + "videos:document.querySelectorAll('video').length,"
                     + "playing:(function(){var v=document.querySelector('video');"
                     + "return v?(!v.paused&&v.currentTime>0):null})(),"
@@ -305,7 +310,8 @@ public final class PageAudio {
               var RATE = %d, BLOCK = %d, NAME = '%s';
               var state = { ctx: null, mix: null, output: null, processor: null,
                             workletStatus: 'unavailable', sources: new Set(),
-                            tapped: 0, routes: new WeakMap(), playing: new Set() };
+                            tapped: 0, routes: new WeakMap(), playing: new Set(),
+                            audible: null };
               window.__wdcdpAudio = state;
 
               function canSend() {
@@ -367,29 +373,98 @@ public final class PageAudio {
               }
 
               function setOutput(entry, output) {
-                if (entry.active === output) return;
-                // Track the output that is actually connected, not just the raw source.
-                if (entry.active) {
-                  try { entry.active.disconnect(state.mix); } catch (e) {}
-                  entry.active = null;
+                if (entry.output === output) return;
+                // Only the source side moves here. The mix connection belongs to
+                // setGain, so an element can never reach the mix by two paths.
+                var previous = entry.output;
+                entry.output = output;
+                if (entry.sink) {
+                  try { previous && previous.disconnect(entry.sink); } catch (e) {}
+                  try { output.connect(entry.sink); } catch (e) {}
                 }
-                if (output) {
-                  output.connect(state.mix);
-                  entry.active = output;
+              }
+
+              /**
+               * Give an element its own gain into the mix, once.
+               *
+               * <p>Every element reaches {@code state.mix} through exactly one gain
+               * node, created here and never rebuilt. Rebuilding it was a real bug
+               * in this fix's first version: the node was recreated at gain 0 while
+               * the level setter believed the level was already correct, so the
+               * chosen player stayed silent - measured as a 120 px element reporting
+               * {@code audible="first"} with {@code gain=0} and a completely silent
+               * capture.</p>
+               */
+              function ensureSink(entry) {
+                if (entry.sink) return entry.sink;
+                var sink = state.ctx.createGain();
+                // Created silent: only the selector raises a level, so a second
+                // player can never leak a block at full gain before it has run.
+                sink.gain.value = 0;
+                entry.output.connect(sink);
+                sink.connect(state.mix);
+                entry.sink = sink;
+                entry.active = sink;
+                return sink;
+              }
+
+              /**
+               * Set an element's level in the mix.
+               *
+               * <p>A gain of zero rather than a disconnect. Disconnecting a tapped
+               * element leaves its Web Audio source feeding nothing, and Chrome then
+               * stops advancing that element's clock: measured directly, it reported
+               * {@code paused:false, readyState:4} with {@code currentTime} frozen at
+               * 0 for six seconds while emitting {@code suspend}. A site would see a
+               * stalled player, and one that reports its own position (Bilibili
+               * does) can break resume and seeking. A silent gain keeps the clock
+               * running and contributes nothing audible.</p>
+               */
+              function setGain(entry, value) {
+                var sink = ensureSink(entry);
+                if (sink.gain.value === value) return;
+                try {
+                  // Cancel, then anchor at the current value and ramp to the target.
+                  // A plain setTargetAtTime was measured NOT to reach the target
+                  // here: the element being faded out kept its full level, so both
+                  // players stayed audible. An explicit ramp is unambiguous, and
+                  // 40 ms is short enough to be inaudible as a fade and long enough
+                  // not to click.
+                  var now = state.ctx.currentTime;
+                  sink.gain.cancelScheduledValues(now);
+                  sink.gain.setValueAtTime(sink.gain.value, now);
+                  sink.gain.linearRampToValueAtTime(value, now + 0.04);
+                } catch (e) {
+                  sink.gain.value = value;
                 }
+              }
+
+              /** Detach an element from the mix completely, for a stopped player. */
+              function detach(entry) {
+                if (!entry.sink) return;
+                try { entry.output && entry.output.disconnect(entry.sink); } catch (e) {}
+                try { entry.sink.disconnect(state.mix); } catch (e) {}
+                entry.active = null;
+                entry.sink = null;
               }
 
               function stopElement(media) {
                 var entry = state.routes.get(media);
                 if (!entry) return;
-                setOutput(entry, null);
+                detach(entry);
                 state.playing.delete(media);
-                if (state.sources.delete(entry) && state.sources.size === 0) {
-                  var binding = window[NAME];
-                  if (typeof binding === 'function') binding('stop');
+                if (state.sources.delete(entry)) {
+                  // What is left may now be the only player, so it has to become
+                  // the audible one. Without this a page whose main player stopped
+                  // would go silent until something else was tapped.
+                  if (state.sources.size === 0) {
+                    var binding = window[NAME];
+                    if (typeof binding === 'function') binding('stop');
+                  } else {
+                    selectMix();
+                  }
                 }
               }
-
               function pruneSources() {
                 for (var entry of state.sources) {
                   var media = entry.media;
@@ -632,15 +707,68 @@ public final class PageAudio {
                     state.untapped = (state.untapped || 0) + 1;
                     return;
                   }
-                  entry = {media, source, output: source, active: null};
+                  entry = {media, source, output: source, active: null, sink: null};
                   state.routes.set(media, entry);
                   state.tapped++;
                 }
                 connectProcessor(ctx);
-                setOutput(entry, entry.output);
                 state.sources.add(entry);
                 state.playing.add(media);
+                selectMix();
                 if (ctx.state === 'suspended') ctx.resume().catch(function () {});
+              }
+
+              /** The visible box of a media element, or 0 when it has none. */
+              function areaOf(media) {
+                if (!media.getBoundingClientRect) return 0;
+                var r = media.getBoundingClientRect();
+                var width = Math.min(innerWidth, r.right) - Math.max(0, r.left);
+                var height = Math.min(innerHeight, r.bottom) - Math.max(0, r.top);
+                if (!(width > 0) || !(height > 0)) return 0;
+                return width * height;
+              }
+
+              /**
+               * The one element whose sound the wall plays.
+               *
+               * Every tapped element used to be connected to the same mix gain, so
+               * a page holding two playing elements had both summed into the wall's
+               * audio. Sites do hold two: a Bilibili route change leaves the previous
+               * player attached while the next one starts, and the front page keeps
+               * muted-by-attribute previews next to real ones. The result was the
+               * same video heard twice, slightly out of phase - reported as
+               * "duplicate audio, it must be opening the page twice".
+               *
+               * Largest visible area wins, because the site's own layout is the most
+               * reliable statement about which player is the main one. An element
+               * with no box at all (an <audio> element, or a video rendered into a
+               * canvas) takes part only when nothing has a box - otherwise an
+               * audio-only page would go silent.
+               */
+              function primaryEntry() {
+                var best = null, bestArea = 0, any = null;
+                for (var entry of state.sources) {
+                  var media = entry.media;
+                  if (!media.isConnected || media.paused || media.ended || media.seeking) continue;
+                  if (media.muted || media.volume === 0) continue;
+                  if (!any) any = entry;
+                  var area = areaOf(media);
+                  if (area > bestArea) {
+                    best = entry;
+                    bestArea = area;
+                  }
+                }
+                return best || any;
+              }
+
+              /** Connect the primary element to the mix and silence everything else. */
+              function selectMix() {
+                var primary = primaryEntry();
+                state.audible = primary ? primary.media : null;
+                for (var entry of state.sources) {
+                  setOutput(entry, entry.output);
+                  setGain(entry, entry === primary ? 1 : 0);
+                }
               }
 
               function tapByStream(ctx, media) {
@@ -671,6 +799,13 @@ public final class PageAudio {
               }
               document.addEventListener('DOMContentLoaded', scan, { once: true });
               window.addEventListener('load', scan, { once: true });
+              // A site that resizes or replaces its player changes which element is
+              // the main one, and the wall must follow without a new tap. Capture
+              // phase on the window keeps this cheap: one handler, and it only
+              // reconnects when the answer actually changed.
+              window.addEventListener('resize', function () {
+                if (state.sources.size > 1) selectMix();
+              }, true);
               scan();
               // Warm the worklet module while the page is idle, so the first
               // playback - which sites often start immediately after a navigation -
