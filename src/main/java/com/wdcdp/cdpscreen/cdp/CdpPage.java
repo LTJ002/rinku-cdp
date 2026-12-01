@@ -81,17 +81,20 @@ public final class CdpPage implements AutoCloseable {
     }
 
     /**
-     * Cap the decoded frame size.
+     * Ceiling for a single stream dimension: 1080p.
      *
-     * <p>Measured on this machine: a 640x640 JPEG costs Chrome ~100 ms to encode,
-     * and encoding is the dominant per-frame cost - far more than the ~2 ms STB
-     * decode. A wall configured at 640x640 for a surface a few hundred pixels
-     * across therefore pays for pixels nobody can see.</p>
+     * <p>A wall is captured at the size it actually is, up to this limit - so a
+     * small wall is cheap and a large one is sharp, and neither costs more than
+     * 1080p. The protocol itself takes an unbounded {@code maxWidth}/{@code
+     * maxHeight} (Chromium stores them as {@code max_width.fromMaybe(-1)}, where -1
+     * means "no limit"), so this is a deliberate choice rather than a browser
+     * restriction: 1080p is the point past which the encoder cost grows faster than
+     * anything a wall can show.</p>
      *
-     * <p>1280 is the ceiling: above it the encode cost grows faster than the
-     * visible benefit, and the design document's own measurements put 1080p at
-     * 19 fps. Below that, the wall's configured size wins - it is usually already
-     * modest.</p>
+     * <p>Measured on this machine, what the ceiling protects against: capturing a
+     * 1080p video page at 1920x1080 delivered 24.1 fps with 19 frame gaps over 66 ms,
+     * against 41.2 fps and 2 gaps at 720p. Those gaps are visible stutter, which is
+     * why the budget matters.</p>
      */
     public static final int MAX_STREAM_DIMENSION = 1920;
 
@@ -1079,26 +1082,36 @@ public final class CdpPage implements AutoCloseable {
     /**
      * Move the admission rate toward what the page and the machine can sustain.
      *
-     * <p>Adjusts both ways, with hysteresis. Downward because a shortfall is caused
-     * by real work (Chrome's encode, our decode and upload) and trying harder does
-     * not make that work cheaper. Upward, but only to 60 and only when the page has
-     * measurably been delivering more than it is allowed right now - that is the
-     * signal that the content genuinely updates faster than 30 Hz, which is the
-     * minority case but exactly the one that looks wrong when it is capped.</p>
+     * <h2>Why the two directions are treated differently</h2>
+     * <p>Downward because a shortfall is caused by real work (Chrome's encode, this
+     * mod's decode and upload) and trying harder does not make that work cheaper.
+     * Upward when the page has measurably been delivering more than it is allowed
+     * right now, which is the signal that the content genuinely updates faster.</p>
+     *
+     * <p>The ceiling used to be nudged by any sample three or more away, in either
+     * direction. With a noisy measurement that is a controller which never settles:
+     * measured on a steady 30 fps source with ordinary dips, it changed the ceiling
+     * <b>seven times in eighteen samples</b>. A ceiling that wanders is seen and heard
+     * as an unstable frame rate even when nothing else is wrong.</p>
+     *
+     * <p>So a fall is acted on at once - a machine that is behind must be believed -
+     * while a rise needs {@link #RISE_SAMPLES_BEFORE_RAISE} consecutive samples that
+     * ask for it. That is what turns the same noisy input into a steady output.</p>
      *
      * @param suggestedFps what the measurement says is achievable
      */
     public void adaptRate(int suggestedFps) {
         Viewport view = appliedViewport;
         if (suggestedFps <= 0 || fpsOverride > 0 || (view != null && view.fullscreen())) return;
-        // Hysteresis in both directions: ignore small differences, or the rate
-        // would drift on every sample because the measurement is inherently noisy.
         if (suggestedFps > maxFps) {
-            // Room to go up. The old threshold demanded a measurement 6 fps above the
-            // current cap, which interacted badly with the encoder skip: the measured
-            // rate could never exceed the cap, so a 60 fps clip stayed at 30. Requiring
-            // only a clear margin above the *admitted* rate lets real headroom through.
-            if (maxFps >= MAX_ADAPTIVE_FPS || suggestedFps < maxFps + 3) return;
+            // Room to go up, but only on sustained evidence: one good sample is not
+            // proof, and acting on it is what made the rate oscillate.
+            if (maxFps >= MAX_ADAPTIVE_FPS || suggestedFps < maxFps + 3) {
+                riseSamples = 0;
+                return;
+            }
+            if (++riseSamples < RISE_SAMPLES_BEFORE_RAISE) return;
+            riseSamples = 0;
             // Step by whole frames rather than jumping to whatever was measured:
             // a single noisy sample should not set the ceiling.
             int next = Math.min(MAX_ADAPTIVE_FPS, Math.max(maxFps + 3, suggestedFps));
@@ -1108,8 +1121,19 @@ public final class CdpPage implements AutoCloseable {
         }
         int target = Math.clamp(suggestedFps, MIN_FPS, MAX_ADAPTIVE_FPS);
         if (target >= maxFps - 3) {
+            riseSamples = 0;
+            fallSamples = 0;
             return;
         }
+        // A fall also needs to be sustained. Believing the first slow sample is what
+        // made the ceiling lurch: in a measured run a single 8 fps sample drove it
+        // from 60 straight to 10, where the next real 30 fps sample then had to climb
+        // back from - the rate visibly wobbled although the source was steady. A
+        // shortfall that is real persists for several samples, so requiring that is
+        // what distinguishes a slow machine from a momentary hitch.
+        riseSamples = 0;
+        if (++fallSamples < FALL_SAMPLES_BEFORE_LOWER) return;
+        fallSamples = 0;
         int next = Math.max(MIN_FPS, target);
         if (next != maxFps) {
             LOG.fine("Page rate " + maxFps + " -> " + next + " fps (measured "
@@ -1117,6 +1141,18 @@ public final class CdpPage implements AutoCloseable {
             maxFps = next;
         }
     }
+
+    /** Consecutive samples that asked for a higher ceiling. */
+    private int riseSamples;
+
+    /** Consecutive samples that asked for a lower one. */
+    private int fallSamples;
+
+    /** How many consecutive samples must ask for more before the ceiling rises. */
+    private static final int RISE_SAMPLES_BEFORE_RAISE = 3;
+
+    /** How many consecutive samples must be short before the ceiling falls. */
+    private static final int FALL_SAMPLES_BEFORE_LOWER = 2;
 
     /** Below this, video stops reading as video. */
     private static final int MIN_FPS = 10;

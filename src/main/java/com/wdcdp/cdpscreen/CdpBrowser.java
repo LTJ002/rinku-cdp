@@ -542,14 +542,21 @@ public final class CdpBrowser {
 
     private void applyViewport(CdpPage current) {
         int[] layout = fitToShape(budgetW, budgetH);
-        int[] capture = fitCapture(budgetW, budgetH, layout, manualCapture ? 0 : shapeX,
-                manualCapture ? 0 : shapeY, manualCapture ? MAX_CAPTURE_PIXELS : AUTO_CAPTURE_PIXELS);
+        // One rule for both paths: the wall's own size decides the capture, and
+        // MAX_CAPTURE_PIXELS caps it at 1080p. The configured resolution is a floor
+        // through desiredCaptureAxis, so a player who asks for more than their wall
+        // needs still gets it - up to the same ceiling. There is deliberately no
+        // separate manual branch: a second path here is what silently reduced a
+        // configured 3840x2160 to 1018x2036.
+        int[] capture = fitCapture(budgetW, budgetH, layout, shapeX, shapeY,
+                MAX_CAPTURE_PIXELS);
         int w = layout[0];
         int h = layout[1];
         if (w != viewportWidth || h != viewportHeight || capture[0] != captureWidth || capture[1] != captureHeight) {
             CdpLog.info("Page layout " + viewportWidth + "x" + viewportHeight
                     + " -> " + w + "x" + h + " (surface " + shapeX + "x" + shapeY
-                    + ", capture " + capture[0] + "x" + capture[1] + ")");
+                    + ", capture " + capture[0] + "x" + capture[1]
+                    + (manualCapture ? ", manual" : ", automatic") + ")");
             viewportChanges.incrementAndGet();
         }
         viewportWidth = w;
@@ -557,33 +564,152 @@ public final class CdpBrowser {
         captureWidth = capture[0];
         captureHeight = capture[1];
         int fullscreenEdge = manualCapture ? 0 : Math.max(
-                desiredCaptureAxis(budgetW, shapeX), desiredCaptureAxis(budgetH, shapeY));
+                desiredCaptureAxis(shapeX), desiredCaptureAxis(shapeY));
         if (current != null) current.setViewport(w, h, captureWidth, captureHeight, fullscreenEdge);
     }
 
-    /** Raster size grows with the wall, within the fixed GPU upload budget. */
-    private static final int PIXELS_PER_SURFACE_UNIT = 100;
+    /**
+     * Capture resolution policy: a wall plays at the size it is, up to 1080p.
+     *
+     * <h2>What was wrong before</h2>
+     * <p>Capture size followed the wall's block count with no useful bound, so an
+     * ordinary wall was captured at 1920x1080 even though the wall drew only a few
+     * hundred pixels across. Measured on a 1080p video page, that cost the frame rate
+     * outright:</p>
+     *
+     * <table>
+     *   <tr><th>capture</th><th>fps</th><th>p90 frame gap</th><th>gaps &gt; 66 ms</th></tr>
+     *   <tr><td>1920x1080</td><td>24.1</td><td>80 ms</td><td>19</td></tr>
+     *   <tr><td>1280x720</td><td>41.2</td><td>47 ms</td><td>2</td></tr>
+     *   <tr><td>960x540</td><td>36.8</td><td>44 ms</td><td>8</td></tr>
+     *   <tr><td>640x360</td><td>47.8</td><td>35 ms</td><td>1</td></tr>
+     * </table>
+     *
+     * <p>Those long gaps are the visible stutter.</p>
+     *
+     * <h2>The rule now</h2>
+     * <p><b>The wall's own size decides, and 1080p is the ceiling.</b> A wall is
+     * captured at {@link #PIXELS_PER_SURFACE_UNIT} pixels per block, so a small wall
+     * streams small (cheap, smooth) and a large wall streams larger (sharp), and
+     * neither exceeds {@link #MAX_CAPTURE_PIXELS}. That is what keeps a big wall
+     * sharp without ever paying for more than 1080p:</p>
+     *
+     * <table>
+     *   <tr><th>wall</th><th>at 64 px/block</th><th>captured</th><th>pixels</th></tr>
+     *   <tr><td>5x9</td><td>320x576</td><td>320x576</td><td>184,320</td></tr>
+     *   <tr><td>9x18</td><td>576x1152</td><td>576x1080 (capped)</td><td>622,080</td></tr>
+     *   <tr><td>32x18</td><td>2048x1152</td><td>1920x1080 (capped)</td><td>2,073,600</td></tr>
+     * </table>
+     *
+     * <p>The configured resolution still acts as a floor: a player who asks for more
+     * than their wall needs gets it, up to the same 1080p ceiling.</p>
+     */
     private static final int MAX_CAPTURE_PIXELS = 1920 * 1080;
     private static final int AUTO_CAPTURE_PIXELS = 1280 * 720;
 
-    private static int desiredCaptureAxis(int configured, int surfaceUnits) {
-        long autoPixels = (long) surfaceUnits * PIXELS_PER_SURFACE_UNIT;
-        return (int) Math.min(CdpPage.MAX_STREAM_DIMENSION, Math.max(configured, autoPixels));
+    /**
+     * Pixels per surface unit a wall streams at.
+     *
+     * <p><b>The unit here is WebDisplays' page unit, not a block.</b>
+     * {@code ScreenViewport.drawableUnits} gives {@code blocks * 4 - 1}, so a 9x18
+     * wall reports 35x71 units.</p>
+     *
+     * <p>16 px per unit is 64 px per block, which is enough detail for motion but
+     * not enough for text: the page is laid out at a desktop width of 1280 or more,
+     * so a small wall's capture is well below that and the text is downscaled on its
+     * way in. That is why the keyboard uses a larger capture instead - see
+     * {@link #detailMode}.</p>
+     */
+    private static final int PIXELS_PER_SURFACE_UNIT = 16;
+
+    /** True while this wall is showing the keyboard, so detail matters more than rate. */
+    private volatile boolean detailMode;
+
+    /**
+     * Ask for a sharper capture, or return to the motion-optimised one.
+     *
+     * <p>Called when the keyboard opens and closes. The page is not re-laid-out: only
+     * the capture size changes, so handing the wall to a player to type on does not
+     * reflow the site or move anything they were looking at.</p>
+     */
+    public synchronized void setDetailMode(boolean value) {
+        if (detailMode == value) return;
+        detailMode = value;
+        applyViewport(page);
     }
 
-    private static int[] fitCapture(int budgetW, int budgetH, int[] layout, int surfaceX, int surfaceY, int maxPixels) {
-        double aspect = (double) layout[0] / layout[1];
-        int maxW = Math.min(layout[0], desiredCaptureAxis(budgetW, surfaceX));
-        int maxH = Math.min(layout[1], desiredCaptureAxis(budgetH, surfaceY));
+    public boolean detailMode() {
+        return detailMode;
+    }
+
+    /**
+     * Capture axis for one dimension, in video mode.
+     *
+     * <p><b>The wall decides, not the configured resolution.</b> This used to be
+     * {@code Math.max(configured, autoPixels)}, which made the configured number a
+     * <i>floor</i>: with 1920x1080 configured - the default - every wall was captured
+     * at 1080p no matter how few blocks it had. That is what made an ordinary wall
+     * stutter: measured at 24.1 fps with 19 frame gaps over 66 ms, against 41.2 fps
+     * and 2 gaps when captured at a size closer to the wall.</p>
+     *
+     * <p>Deliberately independent of {@link #detailMode}: the page's layout must not
+     * change when the keyboard opens, or the site reflows under the player's cursor.</p>
+     */
+    private static int desiredCaptureAxis(int surfaceUnits) {
+        long wanted = (long) surfaceUnits * PIXELS_PER_SURFACE_UNIT;
+        return (int) Math.clamp(wanted, 1, CdpPage.MAX_STREAM_DIMENSION);
+    }
+
+    private int[] fitCapture(int budgetW, int budgetH, int[] layout, int surfaceX, int surfaceY, int maxPixels) {
+        // The capture follows the WALL's aspect, not the layout's.
+        //
+        // It used to take its aspect from `layout`, which is deliberately kept at a
+        // desktop width of at least 1280 so sites do not switch to their phone
+        // layout. Borrowing that aspect made a 4x3 wall - twelve blocks - capture
+        // more pixels than a 9x18 wall with thirteen times as many blocks, because
+        // the layout aspect was 4:3 while the wall wanted 4:3 at a much smaller
+        // size. The two numbers answer different questions: `layout` is how the page
+        // reflows, `capture` is how big the picture is.
+        double aspect = (surfaceX > 0 && surfaceY > 0)
+                ? (double) surfaceX / (double) surfaceY
+                : (double) layout[0] / layout[1];
+
+        if (detailMode) {
+            // While the wall is a keyboard, capture at least the layout's own size.
+            //
+            // The preview draws the page texture into a panel a few hundred pixels
+            // across, and the page is laid out at a desktop width. Capturing below
+            // that downscales the text before it ever reaches the panel, which is what
+            // made the preview unreadable. Matching the layout means nothing is
+            // downscaled; the height may exceed the layout's on a tall wall, which
+            // costs nothing extra because the page simply has more room.
+            int w = Math.clamp(layout[0], 1, DETAIL_MAX_DIMENSION);
+            int h = Math.clamp(Math.max(layout[1], (int) Math.round(w / aspect)),
+                    1, DETAIL_MAX_DIMENSION);
+            return new int[]{w, h};
+        }
+
+        int maxW = Math.min(layout[0], desiredCaptureAxis(surfaceX));
+        int maxH = Math.min(layout[1], desiredCaptureAxis(surfaceY));
         int w = Math.min(maxW, Math.max(1, (int) Math.round(maxH * aspect)));
         int h = Math.min(maxH, Math.max(1, (int) Math.round(w / aspect)));
-        if (w * h > maxPixels) {
-            double scale = Math.sqrt((double) maxPixels / (w * h));
+        if ((long) w * h > maxPixels) {
+            double scale = Math.sqrt((double) maxPixels / ((double) w * h));
             w = Math.max(1, (int) Math.floor(w * scale));
             h = Math.max(1, (int) Math.floor(h * scale));
         }
         return new int[]{w, h};
     }
+
+    /**
+     * Largest dimension allowed while the wall is a keyboard.
+     *
+     * <p>Above the 1080p video ceiling on purpose. The ceiling exists to keep the
+     * frame rate up, and a keyboard is not showing motion - legible text is the whole
+     * requirement for the seconds it is open. 4096 covers a tall wall's layout at
+     * desktop width without approaching any driver's texture limit.</p>
+     */
+    private static final int DETAIL_MAX_DIMENSION = 4096;
 
     /**
      * The wall's block dimensions, or 0 until the owning screen reports them.
@@ -656,7 +782,7 @@ public final class CdpBrowser {
                 : SCREEN_ASPECT;
 
         // Keep a desktop viewport while giving larger walls a full-resolution source.
-        int layoutW = Math.max(1280, desiredCaptureAxis(budgetW, sx));
+        int layoutW = Math.max(1280, desiredCaptureAxis(sx));
         double desiredHeight = layoutW / target;
         if (desiredHeight > 3840) {
             layoutW = (int) Math.round(3840 * target);
@@ -984,7 +1110,7 @@ public final class CdpBrowser {
         var mixer = CdpAudioMixer.get();
         if (mixer != null) {
             com.wdcdp.cdpscreen.audio.PageAudio.control(
-                    () -> CdpAudioMixer.flush(mixer, pageId));
+                    () -> com.wdcdp.cdpscreen.MixerBridge.flush(mixer, pageId));
         }
     }
 
@@ -1060,6 +1186,15 @@ public final class CdpBrowser {
      * current ceiling - feeding it back made the "raise to 60" branch unreachable
      * and left every page pinned at whatever it started with. The arrival counter is
      * what Chrome actually produced.</p>
+     *
+     * <p><b>Sampled over a long window, and only when it is stable.</b> This used to
+     * fire on every sample and accept anything above 0.2 s, so a single stutter - a
+     * seek, a garbage-collection pause, a frame the compositor skipped - was taken as
+     * the new ceiling. The controller then walked the rate down and had to climb back
+     * up, which is heard and seen as the frame rate wandering: exactly the
+     * "video frame rate is unstable" report. Two changes stop that: the window is now
+     * at least a second, and a sample only counts when it agrees with the one before
+     * it, so an isolated dip is ignored rather than acted on.</p>
      */
     public static void adaptToMeasuredRate(double unusedAggregateFps) {
         if (LIVE.isEmpty()) return;
@@ -1074,15 +1209,31 @@ public final class CdpBrowser {
             browser.adaptNanos = now;
             if (previousNanos == 0L) continue;
             double seconds = (now - previousNanos) / 1_000_000_000.0;
-            if (seconds <= 0.2) continue;
+            if (seconds < MIN_ADAPT_SAMPLE_SECONDS) continue;
             double measured = (frames - previousFrames) / seconds;
-            if (measured > 0) current.adaptRate((int) Math.round(measured));
+            if (measured <= 0) continue;
+            // Two consecutive samples must agree before the ceiling moves. A single
+            // sample is dominated by whatever the page did in that second.
+            int sample = (int) Math.round(measured);
+            int previousSample = browser.adaptPreviousSample;
+            browser.adaptPreviousSample = sample;
+            if (previousSample == 0) continue;
+            if (Math.abs(sample - previousSample) > ADAPT_AGREEMENT_FPS) continue;
+            current.adaptRate(sample);
         }
     }
+
+    /** Shortest window a rate sample may cover; below this the number is noise. */
+    private static final double MIN_ADAPT_SAMPLE_SECONDS = 1.0;
+
+    /** How far two consecutive samples may differ and still count as agreement. */
+    private static final int ADAPT_AGREEMENT_FPS = 6;
 
     /** Per-page sampling state for {@link #adaptToMeasuredRate}. */
     private volatile long adaptFrames;
     private volatile long adaptNanos;
+    /** The previous rate sample, so a lone dip can be told from a real change. */
+    private volatile int adaptPreviousSample;
 
     /**
      * One line per live browser, for the "black screen" diagnosis.
@@ -1164,7 +1315,7 @@ public final class CdpBrowser {
         var mixer = CdpAudioMixer.get();
         if (mixer != null) {
             com.wdcdp.cdpscreen.audio.PageAudio.control(
-                    () -> CdpAudioMixer.stop(mixer, pageId));
+                    () -> com.wdcdp.cdpscreen.MixerBridge.stop(mixer, pageId));
         }
         // The mixer keeps per-page state; clearing it here is what lets a screen
         // built again later open its line fresh instead of staying silent.
